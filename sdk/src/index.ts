@@ -41,6 +41,7 @@ export {
   PaymentVerificationError,
   ChannelVerificationError,
   CloseSendLimitError,
+  UnrecoverableCloseError,
   SettlementError,
 } from './shared/errors.js'
 export { PollMaxAttemptsError, PollTimeoutError, TransactionFailedError } from './shared/poll.js'

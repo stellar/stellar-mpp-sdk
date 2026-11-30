@@ -35,6 +35,7 @@ import {
   ChannelVerificationError,
   CloseSendLimitError,
   SettlementError,
+  UnrecoverableCloseError,
 } from '../../shared/errors.js'
 import { wrapFeeBump } from '../../shared/fee-bump.js'
 import { resolveKeypair } from '../../shared/keypairs.js'
@@ -360,7 +361,17 @@ export function channel(parameters: channel.Parameters) {
       // Phase 1b: authoritative cumulative write — under the lock, store only.
       // Phase 2: broadcast and poll for a close — outside the lock.
       const prepared = await doPrepare(credential)
-      const validated = await withCumulativeLock(() => doCommit(prepared))
+      const validated = await withCumulativeLock(() => doCommit(prepared)).catch(
+        async (error: unknown): Promise<never> => {
+          // Only a verification rejection makes sure that the server wrote nothing.
+          // After a store error, the closing latch can be in the store, so that close
+          // keeps its charge.
+          if (error instanceof ChannelVerificationError) {
+            await releaseFeeBudgetCharge(prepared.feeBudgetWindowStartMs)
+          }
+          throw error
+        },
+      )
       return doSettle(validated)
     },
   })
@@ -375,6 +386,8 @@ export function channel(parameters: channel.Parameters) {
     challengeStoreKey: string
     challengeReference: string
     externalId?: string
+    /** Window of the fee budget charge for a close, or null when there is no charge. */
+    feeBudgetWindowStartMs: number | null
   }
 
   type ValidatedCredential =
@@ -539,6 +552,7 @@ export function channel(parameters: channel.Parameters) {
       }
     }
 
+    let feeBudgetWindowStartMs: number | null = null
     if (action === 'close') {
       // A close can only be settled by a server configured with an envelope
       // signer. Reject it before the cumulative update writes the closing
@@ -552,8 +566,8 @@ export function channel(parameters: channel.Parameters) {
       }
       // Likewise, a close the fee budget would refuse must not latch the
       // channel, so the budget is charged here, before the latch, in its own
-      // atomic update. A charge that a later check wastes only over-counts.
-      await enforceFeeBudget()
+      // atomic update. doCommit returns the charge if it rejects the close.
+      feeBudgetWindowStartMs = await enforceFeeBudget()
     }
 
     return {
@@ -564,6 +578,7 @@ export function channel(parameters: channel.Parameters) {
       challengeStoreKey,
       challengeReference: challengeRequest.methodDetails?.reference ?? challenge.id,
       ...(externalId ? { externalId } : {}),
+      feeBudgetWindowStartMs,
     }
   }
 
@@ -827,9 +842,11 @@ export function channel(parameters: channel.Parameters) {
    *
    * The charge is taken in {@link doPrepare}, before the closing latch is
    * written and before any transaction is built or broadcast. A close the
-   * budget refuses therefore never latches the channel, and a close that is
-   * admitted but fails later has still been counted: admitted-but-reverting
-   * transactions cost fees, so over-counting is the safe direction.
+   * budget refuses therefore never latches the channel. A close that
+   * {@link doCommit} rejects gets its charge back, because the server sent no
+   * transaction. A close that fails after the latch keeps its charge. A failed
+   * transaction can still use fees, so a count that is too high is the safe
+   * direction there.
    */
   type FeeBudgetRecord = { windowStartMs: number; spentStroops: number }
 
@@ -880,27 +897,62 @@ export function channel(parameters: channel.Parameters) {
   /**
    * Charges one settlement against the fee budget.
    *
+   * @returns The window of the charge, or `null` when no budget applies.
    * @throws {ChannelVerificationError} If the budget is exceeded.
    */
-  async function enforceFeeBudget(): Promise<void> {
+  async function enforceFeeBudget(): Promise<number | null> {
     if (!feeBudget) {
       // No budget configured — backward compatible behavior.
-      return
+      return null
     }
 
     // Settlement only runs when an envelope signer is configured, so the
     // fee-payer key is always defined here; the early return is purely defensive.
     if (!feeBumpKP && !envelopeKP) {
-      return
+      return null
     }
 
     // Atomic read-modify-write so the budget holds under concurrent settlements
     // (which run outside the cumulative lock).
-    await store.update(feeBudgetStoreKey(), (current): Store.Change<FeeBudgetRecord, void> => ({
-      op: 'set',
-      value: chargeFeeBudget(current as FeeBudgetRecord | null),
-      result: undefined,
-    }))
+    const charged = await store.update(
+      feeBudgetStoreKey(),
+      (current): Store.Change<FeeBudgetRecord, FeeBudgetRecord> => {
+        const record = chargeFeeBudget(current as FeeBudgetRecord | null)
+        return { op: 'set', value: record, result: record }
+      },
+    )
+    return charged.windowStartMs
+  }
+
+  /**
+   * Gives back the charge of a close that {@link doCommit} rejected before it
+   * wrote the latch. The function credits only the window of the charge, so it
+   * does not change a record in a newer window. The function logs a failure of
+   * this write, and the caller still receives the rejection.
+   */
+  async function releaseFeeBudgetCharge(windowStartMs: number | null): Promise<void> {
+    if (windowStartMs === null) return
+    try {
+      await store.update(feeBudgetStoreKey(), (current): Store.Change<FeeBudgetRecord, null> => {
+        const record = current as Partial<FeeBudgetRecord> | null
+        const spent = record?.spentStroops
+        if (
+          record?.windowStartMs !== windowStartMs ||
+          !(typeof spent === 'number' && Number.isSafeInteger(spent) && spent >= 0)
+        ) {
+          return { op: 'noop', result: null }
+        }
+        return {
+          op: 'set',
+          value: { windowStartMs, spentStroops: Math.max(0, spent - maxFeeBumpStroops) },
+          result: null,
+        }
+      })
+    } catch (error) {
+      logger.error(`${LOG_PREFIX} Failed to release the fee budget charge for a rejected close.`, {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
   }
 
   /**
@@ -1272,7 +1324,7 @@ function malformedRecordError(channelAddress: string): ChannelVerificationError 
  * Completion is judged from the chain, not from a transaction's outcome. The
  * helper first reads the channel state and returns `null` without sending
  * anything when a close has started on-chain and `withdrawn` already covers
- * the stored amount. Otherwise it
+ * the stored amount, or when `balance` is zero. Otherwise it
  * sends `close(amount, signature)` and polls for confirmation. The contract
  * pays only the amount not yet withdrawn, so the helper is safe to call again
  * after any failure or unknown outcome: a rejected send, an on-chain failure,
@@ -1300,15 +1352,19 @@ function malformedRecordError(channelAddress: string): ChannelVerificationError 
  *
  * @returns The close transaction hash, or `null` when a confirmed close is
  *   already recorded, there is no stored commitment and nothing is owed (including
- *   an existing empty-channel latch), or the chain already showed a started close
- *   with the stored amount withdrawn, so nothing was sent.
+ *   an existing empty-channel latch), the chain already showed a started close
+ *   with the stored amount withdrawn, or the chain shows the channel holds no
+ *   funds. The helper sends nothing in these cases, and a zero balance does not
+ *   mark the channel closed.
  * @throws {StellarMppError} If `channel` is not a contract address or a numeric
  *   option is out of range (before anything is read or latched).
  * @throws {ChannelVerificationError} If `feePayer` has no `envelopeSigner` or
- *   a signer secret is invalid (before anything is read or latched), a legacy
- *   record has no signature (after latching it), the stored commitment or
- *   send counter is malformed, the store has no atomic `update()`, or the
- *   broadcast returns a non-`PENDING` status.
+ *   a signer secret is invalid (before anything is read or latched), the store
+ *   has no atomic `update()`, a read before the send fails, or the broadcast
+ *   returns a non-`PENDING` status.
+ * @throws {UnrecoverableCloseError} If a legacy record has no signature (after
+ *   latching it), the stored commitment or send counter is malformed. A retry
+ *   fails again until an operator repairs the stored state.
  * @throws {CloseSendLimitError} If the send cap is reached; nothing is sent.
  * @throws {TransactionFailedError} If the close transaction fails on-chain.
  * @throws {PollTimeoutError} If polling exceeds the configured timeout.
@@ -1368,7 +1424,15 @@ export async function closeWithLatestCommitment(
           // Corrupted state is reported and left exactly as found.
           return {
             op: 'noop',
-            result: { success: false, error: malformedRecordError(channelAddress) },
+            result: {
+              success: false,
+              error: new UnrecoverableCloseError(
+                '[stellar:channel] Stored commitment record is malformed.',
+                {
+                  channel: channelAddress,
+                },
+              ),
+            },
           }
         case 'unsigned': {
           // An unsigned record with amount zero owes nothing: latch it if it is
@@ -1384,10 +1448,9 @@ export async function closeWithLatestCommitment(
           }
           const result: Selection = {
             success: false,
-            error: new ChannelVerificationError(
-              `${LOG_PREFIX} No stored commitment to close with`,
-              { channel: channelAddress },
-            ),
+            error: new UnrecoverableCloseError(`${LOG_PREFIX} No stored commitment to close with`, {
+              channel: channelAddress,
+            }),
           }
           // Preserve an unsigned legacy amount, but stop accepting vouchers even
           // though the operator must recover its missing commitment signature.
@@ -1437,6 +1500,25 @@ export async function closeWithLatestCommitment(
     return null
   }
 
+  // A channel with no funds pays nothing, so a simulation of the close can only fail.
+  // The helper does not write the closed marker, so a retry after a top-up still closes.
+  if (state.balance === 0n) {
+    const details = {
+      channel: channelAddress,
+      amount: amount.toString(),
+      withdrawn: state.withdrawn.toString(),
+    }
+    if (amount > state.withdrawn) {
+      logger.warn(
+        `${LOG_PREFIX} Channel holds no funds and the stored commitment is not withdrawn. Nothing to send.`,
+        details,
+      )
+    } else {
+      logger.info(`${LOG_PREFIX} Channel holds no funds. Nothing to send.`, details)
+    }
+    return null
+  }
+
   // Build and sign before counting, so a close that never reaches the network
   // (RPC down, simulation failure) does not use up the send cap.
   const prepared = await buildClose({ ...rest, amount, signature })
@@ -1459,7 +1541,7 @@ export async function closeWithLatestCommitment(
     },
   )
   if (sends.malformed) {
-    throw new ChannelVerificationError(
+    throw new UnrecoverableCloseError(
       `${LOG_PREFIX} Stored close send counter is malformed. Reconcile against the chain before sending more.`,
       { channel: channelAddress },
     )

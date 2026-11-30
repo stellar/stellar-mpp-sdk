@@ -17,6 +17,7 @@ import {
   ChannelVerificationError,
   CloseSendLimitError,
   StellarMppError,
+  UnrecoverableCloseError,
 } from '../../shared/errors.js'
 import { TimeoutError } from '../../shared/timeout.js'
 import {
@@ -2267,6 +2268,35 @@ describe('closeWithLatestCommitment', () => {
     await expect(method.verify(voucher(200n))).rejects.toEqual(closedError)
   })
 
+  it('returns null and sends nothing when the channel holds no funds, and a retry after a top-up closes the channel', async () => {
+    const { store, method, parameters } = setup()
+    const accepted = voucher(100n)
+    await method.verify(accepted)
+    mockGetChannelState.mockResolvedValueOnce({ ...mockHealthyChannelState(), balance: 0n })
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+
+    expect(await closeWithLatestCommitment({ ...parameters, logger })).toBeNull()
+    expect(mockSimulateTransaction).toHaveBeenCalledTimes(0)
+    expect(mockSendTransaction).toHaveBeenCalledTimes(0)
+    expect(mockGetAccount).toHaveBeenCalledTimes(0)
+    expect(await store.get(closeSendsKey)).toBeNull()
+    expect(await store.get(closedKey)).toBeNull()
+    expect(logger.warn.mock.calls).toEqual([
+      [
+        '[stellar:channel] Channel holds no funds and the stored commitment is not withdrawn. Nothing to send.',
+        { channel: CHANNEL_ADDRESS, amount: '100', withdrawn: '0' },
+      ],
+    ])
+
+    expect(await closeWithLatestCommitment({ ...parameters, logger })).toBe('stored-close-hash')
+    expectCloseArgs(accepted)
+    expect(await store.get(closedKey)).toEqual({
+      closedAt: now,
+      txHash: 'stored-close-hash',
+      amount: '100',
+    })
+  })
+
   it('still closes when the stored amount was settled but no close has started', async () => {
     const { store, method, parameters } = setup()
     const accepted = voucher(100n)
@@ -2520,8 +2550,10 @@ describe('closeWithLatestCommitment', () => {
     })
     await store.put(cumulativeKey, { amount: '100' })
 
-    await expect(closeWithLatestCommitment(parameters)).rejects.toEqual(
-      new ChannelVerificationError('[stellar:channel] No stored commitment to close with', {
+    const error = await closeWithLatestCommitment(parameters).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(UnrecoverableCloseError)
+    expect(error).toEqual(
+      new UnrecoverableCloseError('[stellar:channel] No stored commitment to close with', {
         channel: CHANNEL_ADDRESS,
       }),
     )
@@ -2573,8 +2605,10 @@ describe('closeWithLatestCommitment', () => {
       await stateReadStarted.promise
       try {
         if (record) {
-          await expect(closeWithLatestCommitment(parameters)).rejects.toEqual(
-            new ChannelVerificationError('[stellar:channel] No stored commitment to close with', {
+          const error = await closeWithLatestCommitment(parameters).catch((e: unknown) => e)
+          expect(error).toBeInstanceOf(UnrecoverableCloseError)
+          expect(error).toEqual(
+            new UnrecoverableCloseError('[stellar:channel] No stored commitment to close with', {
               channel: CHANNEL_ADDRESS,
             }),
           )
@@ -2620,8 +2654,10 @@ describe('closeWithLatestCommitment', () => {
     await store.put(cumulativeKey, record)
     const put = vi.spyOn(store, 'put')
     const remove = vi.spyOn(store, 'delete')
-    await expect(closeWithLatestCommitment(parameters)).rejects.toEqual(
-      new ChannelVerificationError(`[stellar:channel] ${message}`, { channel: CHANNEL_ADDRESS }),
+    const error = await closeWithLatestCommitment(parameters).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(UnrecoverableCloseError)
+    expect(error).toEqual(
+      new UnrecoverableCloseError(`[stellar:channel] ${message}`, { channel: CHANNEL_ADDRESS }),
     )
     expect(await store.get(cumulativeKey)).toEqual(record)
     expect(put).toHaveBeenCalledTimes(0)
@@ -2834,8 +2870,10 @@ describe('closeWithLatestCommitment', () => {
       await method.verify(accepted)
       await store.put(closeSendsKey, stored)
 
-      await expect(closeWithLatestCommitment(parameters)).rejects.toEqual(
-        new ChannelVerificationError(
+      const error = await closeWithLatestCommitment(parameters).catch((e: unknown) => e)
+      expect(error).toBeInstanceOf(UnrecoverableCloseError)
+      expect(error).toEqual(
+        new UnrecoverableCloseError(
           '[stellar:channel] Stored close send counter is malformed. Reconcile against the chain before sending more.',
           { channel: CHANNEL_ADDRESS },
         ),
@@ -2862,6 +2900,7 @@ describe('closeWithLatestCommitment', () => {
 
     const error = await closeWithLatestCommitment(options).catch((e: unknown) => e)
     expect(error).toBeInstanceOf(CloseSendLimitError)
+    expect(error).toBeInstanceOf(UnrecoverableCloseError)
     expect(error).toEqual(
       new CloseSendLimitError(
         '[stellar:channel] Close send limit reached: 2 close transactions were already sent for this channel. Reconcile against the chain before sending more.',
@@ -3873,6 +3912,172 @@ describe('channel vouchers after a close credential latches the channel', () => 
       expect(((await store.get(budgetKey)) as { spentStroops: number }).spentStroops).toBe(
         5_000_000,
       )
+    })
+  })
+
+  describe('close credentials rejected at commit', () => {
+    const maxFeeBumpStroops = 5_000_000
+    const windowMs = 60_000
+    const now = '2026-10-06T12:00:00.000Z'
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(new Date(now))
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+      mockGetChannelState.mockResolvedValue(mockHealthyChannelState())
+    })
+
+    /**
+     * Sends two close credentials for one channel and holds both at the
+     * on-chain state read. Both pass prepare and charge the budget before either
+     * reaches the commit, so one of them is rejected by doCommit.
+     *
+     * `afterBothCharged` runs after the second budget charge is stored, so the
+     * first close has not committed yet and the second has not committed either.
+     */
+    async function raceTwoCloses(
+      store: Store.AtomicStore,
+      signerKp: Keypair,
+      afterBothCharged: () => Promise<void> = async () => {},
+    ) {
+      const budgetKey = `stellar:channel:feebudget:${signerKp.publicKey()}`
+      let budgetCharges = 0
+      const update = store.update.bind(store)
+      store.update = (async (key: string, fn: any) => {
+        const result = await update(key, fn)
+        if (key === budgetKey && ++budgetCharges === 2) await afterBothCharged()
+        return result
+      }) as any
+
+      // The test uses deferreds because vi.waitFor moves the faked clock.
+      let stateReads = 0
+      let markBothAtStateRead!: () => void
+      const bothAtStateRead = new Promise<void>((resolve) => {
+        markBothAtStateRead = resolve
+      })
+      let releaseStateReads!: () => void
+      const stateReadsReleased = new Promise<void>((resolve) => {
+        releaseStateReads = resolve
+      })
+      mockGetChannelState.mockImplementation(async () => {
+        if (++stateReads === 2) markBothAtStateRead()
+        await stateReadsReleased
+        return mockHealthyChannelState()
+      })
+      mockSimulateTransaction.mockResolvedValue(successSimResult(Buffer.from('raced-close-bytes')))
+      mockGetAccount.mockResolvedValue(new Account(signerKp.publicKey(), '400'))
+      mockPrepareTransaction.mockImplementation((tx: any) => tx)
+      mockSendTransaction.mockResolvedValue({ hash: 'raced-close-hash', status: 'PENDING' })
+      mockGetTransaction.mockResolvedValue({ status: 'SUCCESS' })
+      const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+      const method = channel({
+        channel: CHANNEL_ADDRESS,
+        checkOnChainState: true,
+        commitmentKey: COMMITMENT_KEY,
+        feePayer: { envelopeSigner: signerKp },
+        maxFeeBumpStroops,
+        feeBudget: { maxStroops: 2 * maxFeeBumpStroops, windowMs },
+        store,
+        logger,
+      })
+      const credentials = [0, 1].map(() =>
+        makeSignedCredential({
+          action: 'close',
+          cumulativeAmount: 5000000n,
+          challengeAmount: '5000000',
+        }),
+      )
+
+      const settled = Promise.allSettled(
+        credentials.map((credential) =>
+          method.verify({ credential: credential as any, request: credential.challenge.request }),
+        ),
+      )
+      await bothAtStateRead
+      releaseStateReads()
+      const results = await settled
+      return {
+        fulfilled: results.filter((result) => result.status === 'fulfilled'),
+        rejected: results.filter(
+          (result): result is PromiseRejectedResult => result.status === 'rejected',
+        ),
+        logger,
+      }
+    }
+
+    const closingMessage = '[stellar:channel] Channel is closing — no further credentials accepted.'
+
+    it('gives back the charge of the rejected close, so one charge stays for the channel', async () => {
+      const signerKp = Keypair.random()
+      const store = Store.memory()
+      const budgetKey = `stellar:channel:feebudget:${signerKp.publicKey()}`
+
+      const { fulfilled, rejected } = await raceTwoCloses(store, signerKp)
+
+      expect(fulfilled).toHaveLength(1)
+      expect(rejected).toHaveLength(1)
+      expect(rejected[0]!.reason).toBeInstanceOf(ChannelVerificationError)
+      expect((rejected[0]!.reason as Error).message).toBe(closingMessage)
+      expect(await store.get(budgetKey)).toEqual({
+        windowStartMs: Date.parse(now),
+        spentStroops: maxFeeBumpStroops,
+      })
+    })
+
+    it('does not credit a release to a newer budget window', async () => {
+      const signerKp = Keypair.random()
+      const store = Store.memory()
+      const budgetKey = `stellar:channel:feebudget:${signerKp.publicKey()}`
+      const laterWindowStartMs = Date.parse(now) + windowMs
+
+      // A settlement in a newer window replaces the record during the race.
+      const { fulfilled, rejected } = await raceTwoCloses(store, signerKp, () =>
+        store.put(budgetKey, {
+          windowStartMs: laterWindowStartMs,
+          spentStroops: maxFeeBumpStroops,
+        }),
+      )
+
+      expect(fulfilled).toHaveLength(1)
+      expect(rejected).toHaveLength(1)
+      expect(await store.get(budgetKey)).toEqual({
+        windowStartMs: laterWindowStartMs,
+        spentStroops: maxFeeBumpStroops,
+      })
+    })
+
+    it('throws the commit rejection when the release write fails', async () => {
+      const signerKp = Keypair.random()
+      const store = Store.memory()
+      const budgetKey = `stellar:channel:feebudget:${signerKp.publicKey()}`
+      const update = store.update.bind(store)
+      // The first two budget writes are the charges. The third write is the release.
+      let budgetWrites = 0
+      store.update = (async (key: string, fn: any) => {
+        if (key === budgetKey && ++budgetWrites === 3) {
+          throw new Error('store unavailable')
+        }
+        return update(key, fn)
+      }) as any
+
+      const { fulfilled, rejected, logger } = await raceTwoCloses(store, signerKp)
+
+      expect(fulfilled).toHaveLength(1)
+      expect(rejected).toHaveLength(1)
+      expect((rejected[0]!.reason as Error).message).toBe(closingMessage)
+      expect(logger.error.mock.calls).toEqual([
+        [
+          '[stellar:channel] Failed to release the fee budget charge for a rejected close.',
+          { error: 'store unavailable' },
+        ],
+      ])
+      expect(await store.get(budgetKey)).toEqual({
+        windowStartMs: Date.parse(now),
+        spentStroops: 2 * maxFeeBumpStroops,
+      })
     })
   })
 

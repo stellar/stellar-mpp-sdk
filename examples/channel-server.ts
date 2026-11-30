@@ -23,7 +23,7 @@ import pinoHttp from 'pino-http'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { StrKey, rpc } from '@stellar/stellar-sdk'
 import { Mppx, Store } from 'mppx/server'
-import { CloseSendLimitError, SOROBAN_RPC_URLS } from '../sdk/src/index.js'
+import { SOROBAN_RPC_URLS, UnrecoverableCloseError } from '../sdk/src/index.js'
 import {
   closeWithLatestCommitment,
   getChannelState,
@@ -68,10 +68,12 @@ const mppx = Mppx.create({
 // watchChannel only reports events from the ledger it starts at, so read the
 // latest ledger, then check the channel state, and watch from that ledger on: a
 // close that starts in between shows up in at least one of them.
-// closeWithLatestCommitment is idempotent and reads the chain before sending,
-// so every failure is handled the same way: wait, check the channel still holds
-// funds, call it again. The contract accepts the close until a refund drains
-// the balance, so retries continue past the waiting period while funds remain.
+// closeWithLatestCommitment is idempotent and reads the chain before it sends.
+// After a transient failure, the loop waits, makes sure that the channel still
+// holds funds, and calls the helper again. An UnrecoverableCloseError stops the
+// loop, because a retry cannot succeed until an operator repairs the stored
+// state. The contract accepts the close until a refund removes the balance, so
+// the loop continues after the waiting period while the channel holds funds.
 function closeWhenCloseStarts(feePayer: { envelopeSigner: string; feeBumpSigner?: string }) {
   const network = 'stellar:testnet'
   const retryDelayMs = 15_000
@@ -90,15 +92,30 @@ function closeWhenCloseStarts(feePayer: { envelopeSigner: string; feeBumpSigner?
         if (txHash === null) {
           logger.info(
             { trigger },
-            'Nothing to send: channel already closed on-chain or no commitment stored',
+            'Nothing to send: channel already closed on-chain, no commitment stored, or channel holds no funds',
           )
         } else {
           logger.info({ trigger, txHash }, 'Channel closed with the latest commitment')
         }
         return
       } catch (err) {
-        if (err instanceof CloseSendLimitError) {
-          logger.error({ trigger, err }, 'Close send limit reached; operator action required')
+        if (err instanceof UnrecoverableCloseError) {
+          // The channel state shows the operator the status of the close. The loop
+          // ignores a failed read.
+          const channelState = await getChannelState({
+            channel: Env.channelContract,
+            network,
+          }).catch(() => null)
+          logger.error(
+            {
+              trigger,
+              err,
+              closeEffectiveAtLedger: channelState?.closeEffectiveAtLedger,
+              currentLedger: channelState?.currentLedger,
+              balance: channelState?.balance.toString(),
+            },
+            'Close cannot succeed on retry. Operator action is required',
+          )
           return
         }
         logger.warn({ trigger, err }, 'Close with the latest commitment failed; retrying')
