@@ -45,3 +45,16 @@ export class SettlementError extends StellarMppError {
 }
 
 export class ChannelVerificationError extends StellarMppError {}
+
+/**
+ * A channel close that cannot succeed on retry until an operator repairs or
+ * reconciles the stored state. A retry without that repair fails again.
+ */
+export class UnrecoverableCloseError extends ChannelVerificationError {}
+
+/**
+ * `closeWithLatestCommitment()` has already sent `maxCloseSends` close
+ * transactions for the channel. Nothing more is sent until an operator
+ * reconciles the channel against the chain.
+ */
+export class CloseSendLimitError extends UnrecoverableCloseError {}
