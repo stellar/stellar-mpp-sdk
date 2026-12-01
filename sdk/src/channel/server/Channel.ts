@@ -38,6 +38,7 @@ import {
   UnrecoverableCloseError,
 } from '../../shared/errors.js'
 import { wrapFeeBump } from '../../shared/fee-bump.js'
+import { verifyStrict } from '../../shared/ed25519.js'
 import { resolveKeypair } from '../../shared/keypairs.js'
 import { noopLogger, type Logger } from '../../shared/logger.js'
 import { pollTransaction, TransactionFailedError } from '../../shared/poll.js'
@@ -817,8 +818,8 @@ export function channel(parameters: channel.Parameters) {
       amount: commitmentAmount,
       network,
     })
-    // Equal to the on-chain CommitmentKey, checked above.
-    const valid = configuredCommitmentKP.verify(commitmentBytes, signatureBytes)
+    // Applies the contract's signature rules, so a close is not rejected for this signature.
+    const valid = verifyStrict(commitmentBytes, signatureBytes, rawCommitmentKey)
 
     if (!valid) {
       throw new ChannelVerificationError(
