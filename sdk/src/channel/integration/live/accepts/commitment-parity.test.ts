@@ -20,6 +20,7 @@ import {
   SOROBAN_RPC_URLS,
   STELLAR_TESTNET,
 } from '../../../../constants.js'
+import { verifyStrict } from '../../../../shared/ed25519.js'
 import { pollTransaction } from '../../../../shared/poll.js'
 import { buildCommitmentMessage } from '../../../commitment.js'
 
@@ -172,7 +173,7 @@ describe('commitment encoding parity with the contract', () => {
     )
 
     const signature = kp.sign(message)
-    expect(Keypair.fromPublicKey(kp.publicKey()).verify(message, signature)).toBe(true)
+    expect(verifyStrict(message, signature, kp.rawPublicKey())).toBe(true)
   })
 
   it('binds to the channel address', async () => {
