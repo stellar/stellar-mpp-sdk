@@ -9,19 +9,23 @@
  */
 export function toBaseUnits(amount: string, decimals: number): string {
   if (amount.startsWith('-')) {
-    return '-' + toBaseUnits(amount.slice(1), decimals)
+    const unsigned = amount.slice(1)
+    if (unsigned.startsWith('-')) {
+      throw new Error(`Invalid amount: "${amount}"`)
+    }
+    return '-' + toBaseUnits(unsigned, decimals)
   }
   const parts = amount.split('.')
   if (parts.length > 2) {
     throw new Error(`Invalid amount: "${amount}" contains multiple decimal points`)
   }
   const [whole = '0', frac = ''] = parts
-  if (decimals === 0) return BigInt(whole).toString()
   if (frac.length > decimals) {
     throw new Error(
       `Precision loss: "${amount}" has ${frac.length} fractional digits but only ${decimals} are supported`,
     )
   }
+  if (decimals === 0) return BigInt(whole).toString()
   const paddedFrac = frac.padEnd(decimals, '0')
   const result = (BigInt(whole) * 10n ** BigInt(decimals) + BigInt(paddedFrac)).toString()
   if (result === '0' && !/^0(\.0*)?$/.test(amount)) {
