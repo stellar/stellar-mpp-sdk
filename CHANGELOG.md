@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Accept contract (Soroban custom account, `C…`) payers in pull mode on the charge server
+- Accept contract (Soroban custom account, `C…`) payers in pull mode on the charge server [#115](https://github.com/stellar/stellar-mpp-sdk/pull/115)
   - A `did:pkh:stellar:{network}:C…` credential source is now valid for `type="transaction"` credentials
   - In the sponsored path, the off-chain signature check is skipped only for the payer's own contract auth entry: its `__check_auth` runs in the enforce-mode simulation the server already performs before broadcast. Any other contract authorizer is still rejected
   - Every other auth-entry check still applies: address credentials, the expiration window, no sub-invocations, and coverage of the transfer by the payer's entry
