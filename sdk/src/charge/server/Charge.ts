@@ -544,7 +544,9 @@ export function charge(parameters: charge.Parameters) {
 
           verifyNoSigningAddressInSources(tx, envelopeKP)
 
-          const expectedFrom = publicKeyFromDID(credential.source)
+          // Pull mode accepts a contract (C…) payer: the network enforces its
+          // `__check_auth` when the transfer's `require_auth` runs.
+          const expectedFrom = payerFromDID(credential.source)
           verifyTokenTransfer(tx, {
             amount: expectedAmount,
             currency: expectedCurrency,
@@ -966,12 +968,25 @@ export function charge(parameters: charge.Parameters) {
         // before broadcast; checking it here keeps the guarantee independent of
         // the RPC's auth-mode semantics and fails fast, before the rebuild, with
         // a precise error rather than a generic simulation failure.
-        try {
-          verifyAuthEntrySignature(entry, networkPassphrase)
-        } catch (error) {
-          throw new PaymentVerificationError(`${LOG_PREFIX} Auth entry signature is invalid.`, {
-            details: error instanceof Error ? error.message : String(error),
-          })
+        //
+        // The payer's own contract authorizer (a Soroban custom account) has no
+        // off-chain verifiable signature: its signature field is whatever its
+        // own `__check_auth` expects. For that entry only, the enforce-mode
+        // simulation below, which runs the contract's `__check_auth` against
+        // ledger state, is the authority; every structural check above and the
+        // transfer coverage check below still apply. Any other contract
+        // authorizer is still verified here, and so rejected.
+        const isPayerContractEntry =
+          addressCred.address.type === 'scAddressTypeContract' &&
+          entryAddress.toString() === expectedTransfer.from
+        if (!isPayerContractEntry) {
+          try {
+            verifyAuthEntrySignature(entry, networkPassphrase)
+          } catch (error) {
+            throw new PaymentVerificationError(`${LOG_PREFIX} Auth entry signature is invalid.`, {
+              details: error instanceof Error ? error.message : String(error),
+            })
+          }
         }
 
         // Bind the entry to the settled transfer: its authorizer must be the
@@ -1350,9 +1365,12 @@ function validateSimulationEvents(
 // ---------------------------------------------------------------------------
 
 /**
- * Extracts the Stellar public key from a `did:pkh` DID string.
+ * Extracts the Stellar account public key from a `did:pkh` DID string.
  *
  * Format: `did:pkh:stellar:{network}:{G...publicKey}`
+ *
+ * Used by push mode, where the credential holder must sign with the payer's
+ * ed25519 key, so only stellar-account (G…) payers are accepted.
  *
  * Throws `PaymentVerificationError` if the source is absent, not a string,
  * or does not conform to the expected `did:pkh` format. A credential without
@@ -1360,6 +1378,47 @@ function validateSimulationEvents(
  * matched to the credential.
  */
 function publicKeyFromDID(source: unknown): string {
+  const pubKey = addressFromDID(source)
+  try {
+    Keypair.fromPublicKey(pubKey)
+  } catch {
+    throw new PaymentVerificationError(
+      `${LOG_PREFIX} Credential source contains an invalid Stellar public key.`,
+      { source },
+    )
+  }
+  return pubKey
+}
+
+/**
+ * Extracts the payer address from a `did:pkh` DID string for pull mode.
+ *
+ * Format: `did:pkh:stellar:{network}:{G... | C...}`
+ *
+ * Pull mode accepts both stellar-account (G…) and contract (C…) payers. A
+ * contract payer is a Soroban custom account whose authorization is enforced
+ * by its own `__check_auth` when the settled transfer calls `require_auth`.
+ *
+ * Throws `PaymentVerificationError` if the source is absent, not a string,
+ * does not conform to the expected `did:pkh` format, or carries neither a valid
+ * account public key nor a valid contract address.
+ */
+function payerFromDID(source: unknown): string {
+  const address = addressFromDID(source)
+  if (!StrKey.isValidEd25519PublicKey(address) && !StrKey.isValidContract(address)) {
+    throw new PaymentVerificationError(
+      `${LOG_PREFIX} Credential source contains an invalid Stellar public key.`,
+      { source },
+    )
+  }
+  return address
+}
+
+/**
+ * Splits a `did:pkh:stellar:{network}:{address}` DID and returns the address
+ * segment, without validating it.
+ */
+function addressFromDID(source: unknown): string {
   if (typeof source !== 'string' || !source) {
     throw new PaymentVerificationError(
       `${LOG_PREFIX} Credential source is required to verify the sender address.`,
@@ -1367,7 +1426,7 @@ function publicKeyFromDID(source: unknown): string {
     )
   }
   const parts = source.split(':')
-  // did : pkh : stellar : {network} : {pubkey}
+  // did : pkh : stellar : {network} : {address}
   if (
     parts.length === 5 &&
     parts[0] === 'did' &&
@@ -1375,16 +1434,7 @@ function publicKeyFromDID(source: unknown): string {
     parts[2] === 'stellar' &&
     parts[3] // non-empty network
   ) {
-    const pubKey = parts[4]
-    try {
-      Keypair.fromPublicKey(pubKey)
-    } catch {
-      throw new PaymentVerificationError(
-        `${LOG_PREFIX} Credential source contains an invalid Stellar public key.`,
-        { source },
-      )
-    }
-    return pubKey
+    return parts[4]
   }
   throw new PaymentVerificationError(
     `${LOG_PREFIX} Credential source has invalid format — expected did:pkh:stellar:{network}:{pubkey}.`,

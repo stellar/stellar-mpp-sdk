@@ -27,6 +27,8 @@ import { getAddressCredentials } from './getAddressCredentials.js'
  * Only stellar-account (ed25519) authorizers are supported, matching the
  * credentials the charge client emits. Source-account and contract (custom
  * `__check_auth`) authorizers cannot be verified off-chain and are rejected.
+ * A caller may skip this check for the payer's own contract authorizer and rely
+ * on an enforce-mode simulation instead (see the charge server's sponsored path).
  *
  * @throws {StellarMppError} If the entry is not address-signed by a stellar
  *   account, the signature payload is malformed, the signer is not the

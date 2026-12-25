@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Accept contract (Soroban custom account, `C…`) payers in pull mode on the charge server [#115](https://github.com/stellar/stellar-mpp-sdk/pull/115)
+  - A `did:pkh:stellar:{network}:C…` credential source is now valid for `type="transaction"` credentials
+  - In the sponsored path, the off-chain signature check is skipped only for the payer's own contract auth entry: its `__check_auth` runs in the enforce-mode simulation the server already performs before broadcast. Any other contract authorizer is still rejected
+  - Every other auth-entry check still applies: address credentials, the expiration window, no sub-invocations, and coverage of the transfer by the payer's entry
+  - Push mode (`signedHash` / `hash`) still requires a stellar-account (`G…`) source, since a contract cannot sign a push credential
 - Keep the latest accepted channel commitment on the server and add helpers to close the channel with it [#92](https://github.com/stellar/stellar-mpp-sdk/pull/92)
   - The commitment signature is stored next to the cumulative amount; `getLatestCommitment()` reads the pair. Records written by earlier versions have no signature until the next accepted voucher; closing such a record latches the channel and throws, and the operator supplies the signature to `close()` by hand
   - `closeWithLatestCommitment()` stops voucher acceptance and selects the pair in one atomic store update, so every voucher is either covered by the close or rejected. It reads the chain first and returns `null` without sending when a close has started and the stored amount is already withdrawn, so it is safe to call repeatedly and from several instances after any failure

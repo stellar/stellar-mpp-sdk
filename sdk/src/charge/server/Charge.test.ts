@@ -9,6 +9,7 @@ import {
   Memo,
   Operation,
   SorobanDataBuilder,
+  StrKey,
   Transaction,
   TransactionBuilder,
   authorizeEntry,
@@ -1230,6 +1231,51 @@ describe('charge push-mode sender verification', () => {
       method.verify({ credential: cred as any, request: cred.challenge.request }),
     ).rejects.toThrow('invalid Stellar public key')
   })
+
+  it.each([
+    { type: 'hash' as const, sourceSignature: undefined },
+    { type: 'signedHash' as const, sourceSignature: '00'.repeat(64) },
+  ])(
+    'rejects a contract (C…) source DID in push mode ($type)',
+    async ({ type, sourceSignature }) => {
+      // A contract payer cannot sign a push-mode credential, so push mode keeps
+      // requiring a stellar-account (G…) source even though pull mode accepts
+      // contract payers.
+      mockGetTransaction.mockResolvedValueOnce({ status: 'SUCCESS', envelopeXdr: 'unused' })
+      const challenge = Challenge.from({
+        id: `test-${crypto.randomUUID()}`,
+        realm: 'localhost',
+        method: 'stellar',
+        intent: 'charge',
+        request: {
+          amount: '10000000',
+          currency: USDC_SAC_TESTNET,
+          recipient: RECIPIENT,
+          methodDetails: { network: 'stellar:testnet' },
+        },
+      })
+      const hash = testHash(`contract-push-${type}`)
+      const cred = Object.assign(
+        Credential.from({
+          challenge,
+          payload:
+            type === 'hash' ? { type, hash } : { type, hash, sourceSignature: sourceSignature! },
+        }),
+        { source: `did:pkh:stellar:testnet:${CONTRACT_PAYER}` },
+      )
+
+      const method = charge({
+        recipient: RECIPIENT,
+        currency: USDC_SAC_TESTNET,
+        store: Store.memory(),
+        allowUnsignedPush: true,
+      })
+
+      await expect(
+        method.verify({ credential: cred as any, request: cred.challenge.request }),
+      ).rejects.toThrow('invalid Stellar public key')
+    },
+  )
 })
 
 describe('charge push-mode verification', () => {
@@ -2017,6 +2063,8 @@ describe('charge concurrency: no global serial lock', () => {
 
 const NETWORK_PASSPHRASE = 'Test SDF Network ; September 2015'
 const PAYER = Keypair.random()
+/** A Soroban custom account (contract) payer, e.g. a spending-limit smart wallet. */
+const CONTRACT_PAYER = StrKey.encodeContract(Buffer.from(Keypair.random().rawPublicKey()))
 
 function buildTransferTx(opts: {
   source: string
@@ -3924,10 +3972,11 @@ describe('charge validateAuthEntries (sponsored path)', () => {
   function buildSponsoredTxWithAuth(
     authEntries: xdr.SorobanAuthorizationEntry[],
     maxTimeSeconds?: number,
+    from: string = PAYER.publicKey(),
   ) {
     const tx = buildTransferTx({
       source: ALL_ZEROS,
-      from: PAYER.publicKey(),
+      from,
       to: RECIPIENT,
       amount: 10000000n,
       currency: USDC_SAC_TESTNET,
@@ -3944,7 +3993,11 @@ describe('charge validateAuthEntries (sponsored path)', () => {
   }
 
   /** Creates a sponsored-path credential (feePayer: true in methodDetails). */
-  function makeSponsoredCredential(txXdr: string, expires?: string) {
+  function makeSponsoredCredential(
+    txXdr: string,
+    expires?: string,
+    payer: string = PAYER.publicKey(),
+  ) {
     const challenge = Challenge.from({
       id: `test-${crypto.randomUUID()}`,
       realm: 'localhost',
@@ -3960,7 +4013,7 @@ describe('charge validateAuthEntries (sponsored path)', () => {
     })
     return Object.assign(
       Credential.from({ challenge, payload: { type: 'transaction', transaction: txXdr } }),
-      { source: `did:pkh:stellar:testnet:${PAYER.publicKey()}` },
+      { source: `did:pkh:stellar:testnet:${payer}` },
     )
   }
 
@@ -4196,6 +4249,149 @@ describe('charge validateAuthEntries (sponsored path)', () => {
       'No authorization entry authorizes the requested transfer.',
     )
     expect(mockSendTransaction).not.toHaveBeenCalled()
+  })
+
+  describe('contract (custom account) payer', () => {
+    /** An opaque custom-account signature: whatever the contract's own
+     *  `__check_auth` expects, not an ed25519 account-signature vector, so it
+     *  cannot be verified off-chain. */
+    const CUSTOM_ACCOUNT_SIGNATURE = xdr.ScVal.scvBytes(Buffer.alloc(64, 0x2a))
+
+    /** An auth entry authorized by the contract payer for the requested transfer. */
+    function makeContractAuthEntry(opts: { to?: string } = {}) {
+      return makeAuthEntry({
+        address: CONTRACT_PAYER,
+        signature: CUSTOM_ACCOUNT_SIGNATURE,
+        rootInvocation: makeRootInvocation({
+          args: transferContractArgs({ from: CONTRACT_PAYER, to: opts.to }),
+        }),
+      })
+    }
+
+    function makeContractCredential(authEntries: xdr.SorobanAuthorizationEntry[]) {
+      const expirySeconds = Math.floor(Date.now() / 1000) + 60
+      return makeSponsoredCredential(
+        buildSponsoredTxWithAuth(authEntries, expirySeconds, CONTRACT_PAYER),
+        new Date(expirySeconds * 1000).toISOString(),
+        CONTRACT_PAYER,
+      )
+    }
+
+    it('accepts a contract payer whose authorization is validated by the enforce-mode simulation', async () => {
+      mockGetLatestLedger.mockResolvedValueOnce({ sequence: 1000 })
+      mockGetAccount.mockResolvedValueOnce(new Account(signerKp.publicKey(), '100'))
+      // The contract's `__check_auth` runs only in the simulation, so the
+      // server must simulate in enforce mode for a contract payer.
+      mockSimulateTransaction.mockImplementationOnce(
+        (_tx: unknown, _resources: unknown, authMode?: string) =>
+          Promise.resolve(
+            authMode === 'enforce'
+              ? {
+                  result: { retval: null },
+                  events: [
+                    makeMockTransferEvent(CONTRACT_PAYER, RECIPIENT, 10000000n, USDC_SAC_TESTNET),
+                  ],
+                  transactionData: new SorobanDataBuilder(),
+                }
+              : { id: 1, error: 'expected enforce-mode simulation' },
+          ),
+      )
+      mockSendTransaction.mockResolvedValueOnce({ hash: 'contract-payer-hash', status: 'PENDING' })
+      mockGetTransaction.mockResolvedValueOnce({ status: 'SUCCESS' })
+
+      const cred = makeContractCredential([makeContractAuthEntry()])
+
+      expect((await verifySponsored(cred)).status).toBe('success')
+      expect(mockSendTransaction).toHaveBeenCalledTimes(1)
+    })
+
+    it('rejects a contract payer before broadcast when the simulation refuses its authorization', async () => {
+      mockGetLatestLedger.mockResolvedValueOnce({ sequence: 1000 })
+      mockGetAccount.mockResolvedValueOnce(new Account(signerKp.publicKey(), '100'))
+      // Models the contract's `__check_auth` rejecting the transfer (e.g. a
+      // spending limit or merchant allowlist refusing it).
+      mockSimulateTransaction.mockResolvedValueOnce({
+        id: 1,
+        error: 'HostError: Auth, InvalidAction',
+      })
+
+      const cred = makeContractCredential([makeContractAuthEntry()])
+
+      await expect(verifySponsored(cred)).rejects.toThrow('Pre-submission simulation failed.')
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
+
+    it('rejects a contract payer whose auth entry authorizes a different transfer', async () => {
+      mockGetLatestLedger.mockResolvedValueOnce({ sequence: 1000 })
+
+      const cred = makeContractCredential([
+        makeContractAuthEntry({ to: Keypair.random().publicKey() }),
+      ])
+
+      await expect(verifySponsored(cred)).rejects.toThrow(
+        'No authorization entry authorizes the requested transfer.',
+      )
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
+
+    it('rejects an extra contract-address auth entry alongside a G… payer', async () => {
+      // The signature skip covers only the payer's own contract entry. An
+      // unrelated contract authorizer padded into the transaction is still
+      // verified off-chain and therefore rejected.
+      mockGetLatestLedger.mockResolvedValueOnce({ sequence: 1000 })
+
+      const cred = makeCredentialExpiringIn(60, [
+        await makeSignedAuthEntry(),
+        makeAuthEntry({
+          address: CONTRACT_PAYER,
+          signature: CUSTOM_ACCOUNT_SIGNATURE,
+          rootInvocation: makeRootInvocation({
+            args: transferContractArgs({ from: CONTRACT_PAYER }),
+          }),
+        }),
+      ])
+
+      await expect(verifySponsored(cred)).rejects.toThrow('Auth entry signature is invalid.')
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
+
+    it('rejects a contract payer tx that also carries another contract authorizer', async () => {
+      mockGetLatestLedger.mockResolvedValueOnce({ sequence: 1000 })
+
+      const otherContract = StrKey.encodeContract(Buffer.from(Keypair.random().rawPublicKey()))
+      const cred = makeContractCredential([
+        makeContractAuthEntry(),
+        makeAuthEntry({
+          address: otherContract,
+          signature: CUSTOM_ACCOUNT_SIGNATURE,
+          rootInvocation: makeRootInvocation({
+            args: transferContractArgs({ from: otherContract }),
+          }),
+        }),
+      ])
+
+      await expect(verifySponsored(cred)).rejects.toThrow('Auth entry signature is invalid.')
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
+
+    it('still rejects a contract payer auth entry that contains sub-invocations', async () => {
+      mockGetLatestLedger.mockResolvedValueOnce({ sequence: 1000 })
+
+      const authEntry = makeAuthEntry({
+        address: CONTRACT_PAYER,
+        signature: CUSTOM_ACCOUNT_SIGNATURE,
+        rootInvocation: makeRootInvocation({
+          args: transferContractArgs({ from: CONTRACT_PAYER }),
+          subInvocations: [makeRootInvocation()],
+        }),
+      })
+      const cred = makeContractCredential([authEntry])
+
+      await expect(verifySponsored(cred)).rejects.toThrow(
+        'Auth entries must not contain sub-invocations',
+      )
+      expect(mockSendTransaction).not.toHaveBeenCalled()
+    })
   })
 })
 
